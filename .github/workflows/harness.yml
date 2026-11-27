@@ -1,0 +1,131 @@
+name: harness
+
+# Muse compute harness: runs a committed job script and returns an artifact.
+# Trigger is workflow_dispatch ONLY (write-access holders only). No push / PR
+# triggers, so forks and external users can never execute code here.
+run-name: "job:${{ inputs.job_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job ID (created by the gha wrapper)"
+        required: true
+        type: string
+      job_sha:
+        description: "Commit SHA that contains jobs/<job_id>/run.sh"
+        required: true
+        type: string
+      timeout_minutes:
+        description: "Timeout for the job script (1-350, default 60)"
+        required: false
+        default: "60"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: muse-compute-harness
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    permissions:
+      contents: read
+    env:
+      JOB_ID: ${{ inputs.job_id }}
+      JOB_SHA: ${{ inputs.job_sha }}
+      JOB_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [[ "$JOB_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "invalid job_id"; exit 1; }
+          [[ "$JOB_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid job_sha"; exit 1; }
+          [[ "$JOB_TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || { echo "invalid timeout"; exit 1; }
+          [ "$JOB_TIMEOUT_MINUTES" -ge 1 ] && [ "$JOB_TIMEOUT_MINUTES" -le 350 ] || { echo "timeout out of range"; exit 1; }
+
+      - name: Checkout job commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.job_sha }}
+          persist-credentials: false
+
+      - name: Run job script
+        id: runjob
+        run: |
+          set +e
+          mkdir -p _result/outputs
+          JOB_DIR="jobs/$JOB_ID"
+          if [ ! -f "$JOB_DIR/run.sh" ]; then
+            echo "run.sh not found at $JOB_DIR/run.sh" | tee _result/stdout.log
+            echo 127 > _result/exit_code
+            cp _result/stdout.log _result/stderr.log
+            exit 0
+          fi
+          STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "$STARTED" > _result/started_at
+          cd "$JOB_DIR"
+          timeout --signal=TERM --kill-after=30s "$((JOB_TIMEOUT_MINUTES * 60))s" bash run.sh \
+            > "$GITHUB_WORKSPACE/_result/stdout.log" 2> "$GITHUB_WORKSPACE/_result/stderr.log"
+          CODE=$?
+          cd "$GITHUB_WORKSPACE"
+          echo "$CODE" > _result/exit_code
+          if [ -d "$JOB_DIR/outputs" ]; then cp -r "$JOB_DIR/outputs/." _result/outputs/ 2>/dev/null || true; fi
+          echo "exit_code=$CODE"
+          exit 0
+
+      - name: Build result.json and summary
+        if: always()
+        run: |
+          set -euo pipefail
+          CODE=$(cat _result/exit_code 2>/dev/null || echo "unknown")
+          STARTED=$(cat _result/started_at 2>/dev/null || echo "")
+          FINISHED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          TIMED_OUT=false; [ "$CODE" = "124" ] || [ "$CODE" = "137" ] && TIMED_OUT=true
+          python3 - "$CODE" "$STARTED" "$FINISHED" "$TIMED_OUT" <<'PY'
+          import json, os, sys
+          code, started, finished, timed_out = sys.argv[1:5]
+          outputs = []
+          for root, _dirs, files in os.walk("_result/outputs"):
+              for f in files:
+                  outputs.append(os.path.join(root, f).removeprefix("_result/"))
+          result = {
+              "job_id": os.environ.get("JOB_ID", ""),
+              "job_sha": os.environ.get("JOB_SHA", ""),
+              "exit_code": int(code) if code.lstrip("-").isdigit() else code,
+              "timed_out": timed_out == "true",
+              "started_at": started,
+              "finished_at": finished,
+              "runner": os.environ.get("RUNNER_OS", "") + "/" + os.environ.get("RUNNER_ARCH", ""),
+              "outputs": sorted(outputs),
+          }
+          with open("_result/result.json", "w") as fh:
+              json.dump(result, fh, indent=2)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(f"## job {result['job_id']}\n\n")
+              fh.write(f"- exit_code: `{result['exit_code']}` timed_out: `{result['timed_out']}`\n")
+              fh.write(f"- started: {started} finished: {finished}\n")
+              fh.write(f"- outputs: {', '.join(result['outputs']) or '(none)'}\n")
+          PY
+          {
+            echo "--- stdout (tail) ---"; tail -n 50 _result/stdout.log 2>/dev/null || true
+            echo "--- stderr (tail) ---"; tail -n 50 _result/stderr.log 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: result-${{ inputs.job_id }}
+          path: _result
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Fail if job failed
+        if: always()
+        run: |
+          CODE=$(cat _result/exit_code 2>/dev/null || echo 1)
+          [ "$CODE" = "0" ] || { echo "job script exited with $CODE"; exit 1; }
